@@ -45,6 +45,8 @@ const mockAgentService = vi.hoisted(() => ({
   activatePendingApproval: vi.fn(),
   update: vi.fn(),
   updatePermissions: vi.fn(),
+  listConfigRevisions: vi.fn(),
+  getConfigRevision: vi.fn(),
   getChainOfCommand: vi.fn(),
   resolveByReference: vi.fn(),
 }));
@@ -89,6 +91,8 @@ const mockSecretService = vi.hoisted(() => ({
 }));
 
 const mockAgentInstructionsService = vi.hoisted(() => ({
+  getBundle: vi.fn(),
+  readFile: vi.fn(),
   materializeManagedBundle: vi.fn(),
 }));
 const mockCompanySkillService = vi.hoisted(() => ({
@@ -300,6 +304,8 @@ describe.sequential("agent permission routes", () => {
     mockAgentService.activatePendingApproval.mockReset();
     mockAgentService.update.mockReset();
     mockAgentService.updatePermissions.mockReset();
+    mockAgentService.listConfigRevisions.mockReset();
+    mockAgentService.getConfigRevision.mockReset();
     mockAgentService.getChainOfCommand.mockReset();
     mockAgentService.resolveByReference.mockReset();
     mockAccessService.canUser.mockReset();
@@ -320,6 +326,8 @@ describe.sequential("agent permission routes", () => {
     mockIssueService.list.mockReset();
     mockSecretService.normalizeAdapterConfigForPersistence.mockReset();
     mockSecretService.resolveAdapterConfigForRuntime.mockReset();
+    mockAgentInstructionsService.getBundle.mockReset();
+    mockAgentInstructionsService.readFile.mockReset();
     mockAgentInstructionsService.materializeManagedBundle.mockReset();
     mockCompanySkillService.listRuntimeSkillEntries.mockReset();
     mockCompanySkillService.resolveRequestedSkillKeys.mockReset();
@@ -343,6 +351,8 @@ describe.sequential("agent permission routes", () => {
     });
     mockAgentService.update.mockResolvedValue(baseAgent);
     mockAgentService.updatePermissions.mockResolvedValue(baseAgent);
+    mockAgentService.listConfigRevisions.mockResolvedValue([]);
+    mockAgentService.getConfigRevision.mockResolvedValue(null);
     mockAccessService.canUser.mockResolvedValue(true);
     mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
       const allowed = Boolean(await mockAccessService.canUser());
@@ -382,6 +392,18 @@ describe.sequential("agent permission routes", () => {
         },
       }),
     );
+    mockAgentInstructionsService.getBundle.mockResolvedValue({
+      agentId,
+      companyId,
+      mode: "managed",
+      rootPath: "/tmp/agent-1",
+      entryFile: "AGENTS.md",
+      files: [],
+    });
+    mockAgentInstructionsService.readFile.mockResolvedValue({
+      path: "AGENTS.md",
+      content: "# Agent\n",
+    });
     mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
     mockCompanySkillService.resolveRequestedSkillKeys.mockImplementation(
       async (_companyId: string, requested: string[]) => requested,
@@ -886,6 +908,310 @@ describe.sequential("agent permission routes", () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toContain("urlKey");
     expect(mockAgentService.list).not.toHaveBeenCalled();
+  });
+
+  it("shows redacted model configuration on the agent list for read-only config access", async () => {
+    mockAgentService.list.mockResolvedValue([
+      {
+        ...baseAgent,
+        adapterConfig: {
+          model: "gpt-5.4",
+          apiKey: "super-secret",
+          env: {
+            PAPERCLIP_API_KEY: "pc-secret",
+            GH_TOKEN: "gh-secret",
+            CLAUDE_API_KEY: "claude-secret",
+          },
+          instructions: "Do not expose raw instructions.",
+          instructionsText: "Do not expose raw instruction text.",
+          promptTemplate: "You are the secret agent prompt.",
+          bootstrapPromptTemplate: "Bootstrap with secret instructions.",
+          instructionsRootPath: "/private/instructions",
+          instructionsEntryFile: "AGENTS.md",
+          instructionsFilePath: "/private/instructions/AGENTS.md",
+          rawKeys: ["model", "instruction-path", "instructionsFilePath", "promptTemplate", "PAPERCLIP_API_KEY"],
+        },
+        runtimeConfig: {
+          heartbeat: {
+            enabled: true,
+          },
+          modelProfiles: {
+            cheap: {
+              adapterConfig: {
+                model: "gpt-5.4-mini",
+                env: {
+                  PAPERCLIP_API_KEY: "nested-pc-secret",
+                },
+                instructionsFilePath: "/private/instructions/cheap.md",
+                promptTemplate: "Nested secret prompt.",
+                rawKeys: ["model", "instruction-path", "instructionsFilePath", "promptTemplate", "PAPERCLIP_API_KEY"],
+              },
+            },
+          },
+        },
+      },
+    ]);
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
+      if (input.action === "agent_config:read") {
+        return {
+          allowed: true,
+          reason: "allow_explicit_grant",
+          explanation: "Allowed by read-only config grant",
+        };
+      }
+      if (input.action === "agents:create") {
+        return {
+          allowed: false,
+          reason: "deny_missing_grant",
+          explanation: "Missing permission: agents:create.",
+        };
+      }
+      return {
+        allowed: true,
+        reason: "allow_explicit_grant",
+        explanation: "Allowed by test grant",
+      };
+    });
+
+    const app = await createApp({
+      type: "agent",
+      agentId: "33333333-3333-4333-8333-333333333333",
+      companyId,
+      companyIds: [companyId],
+      source: "agent_key",
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get(`/api/companies/${companyId}/agents`));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body[0]).toMatchObject({
+      adapterConfig: {
+        model: "gpt-5.4",
+        apiKey: "***REDACTED***",
+        rawKeys: ["model"],
+      },
+      runtimeConfig: {
+        heartbeat: {
+          enabled: true,
+        },
+        modelProfiles: {
+          cheap: {
+            adapterConfig: {
+              model: "gpt-5.4-mini",
+              rawKeys: ["model"],
+            },
+          },
+        },
+      },
+    });
+    expect(JSON.stringify(res.body)).not.toContain("promptTemplate");
+    expect(JSON.stringify(res.body)).not.toContain("bootstrapPromptTemplate");
+    expect(JSON.stringify(res.body)).not.toContain("instructionsText");
+    expect(JSON.stringify(res.body)).not.toContain("instructionsRootPath");
+    expect(JSON.stringify(res.body)).not.toContain("instructionsEntryFile");
+    expect(JSON.stringify(res.body)).not.toContain("instructionsFilePath");
+    expect(JSON.stringify(res.body)).not.toContain("env");
+    expect(JSON.stringify(res.body)).not.toContain("PAPERCLIP_API_KEY");
+    expect(JSON.stringify(res.body)).not.toContain("GH_TOKEN");
+    expect(JSON.stringify(res.body)).not.toContain("CLAUDE_API_KEY");
+    expect(JSON.stringify(res.body)).not.toContain("instruction-path");
+    expect(JSON.stringify(res.body)).not.toContain("secret agent prompt");
+    expect(JSON.stringify(res.body)).not.toContain("/private/instructions");
+  });
+
+  it("removes instruction-bearing fields from read-only agent config surfaces", async () => {
+    const instructionBearingAgent = {
+      ...baseAgent,
+      adapterConfig: {
+        model: "gpt-5.4",
+        env: {
+          PAPERCLIP_API_KEY: "pc-secret",
+          GH_TOKEN: "gh-secret",
+          CLAUDE_API_KEY: "claude-secret",
+        },
+        instructions: "Do not expose raw instructions.",
+        instructionsText: "Do not expose raw instruction text.",
+        promptTemplate: "Do not expose this system prompt.",
+        bootstrapPromptTemplate: "Do not expose this bootstrap prompt.",
+        instructionsRootPath: "/private/agent/instructions",
+        instructionsEntryFile: "AGENTS.md",
+        instructionsFilePath: "/private/agent/instructions/AGENTS.md",
+        rawKeys: ["model", "instruction-path", "instructionsFilePath", "promptTemplate", "PAPERCLIP_API_KEY"],
+      },
+      runtimeConfig: {
+        modelProfiles: {
+          cheap: {
+            adapterConfig: {
+              model: "gpt-5.4-mini",
+              env: {
+                PAPERCLIP_API_KEY: "nested-pc-secret",
+              },
+              instructionsFilePath: "/private/agent/instructions/cheap.md",
+              promptTemplate: "Nested prompt body.",
+              rawKeys: ["model", "instruction-path", "instructionsFilePath", "promptTemplate", "PAPERCLIP_API_KEY"],
+            },
+          },
+        },
+      },
+    };
+    mockAgentService.getById.mockResolvedValue(instructionBearingAgent);
+    mockAgentService.list.mockResolvedValue([instructionBearingAgent]);
+    mockAgentService.listConfigRevisions.mockResolvedValue([
+      {
+        id: "revision-1",
+        agentId,
+        companyId,
+        beforeConfig: instructionBearingAgent,
+        afterConfig: instructionBearingAgent,
+        createdAt: new Date("2026-03-19T00:00:00.000Z"),
+      },
+    ]);
+    mockAgentService.getConfigRevision.mockResolvedValue({
+      id: "revision-1",
+      agentId,
+      companyId,
+      beforeConfig: instructionBearingAgent,
+      afterConfig: instructionBearingAgent,
+      createdAt: new Date("2026-03-19T00:00:00.000Z"),
+    });
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
+      if (input.action === "agent_config:read") {
+        return {
+          allowed: true,
+          reason: "allow_explicit_grant",
+          explanation: "Allowed by read-only config grant",
+        };
+      }
+      if (input.action === "agents:create") {
+        return {
+          allowed: false,
+          reason: "deny_missing_grant",
+          explanation: "Missing permission: agents:create.",
+        };
+      }
+      return {
+        allowed: true,
+        reason: "allow_explicit_grant",
+        explanation: "Allowed by test grant",
+      };
+    });
+
+    const app = await createApp({
+      type: "agent",
+      agentId: "33333333-3333-4333-8333-333333333333",
+      companyId,
+      companyIds: [companyId],
+      source: "agent_key",
+    });
+
+    const responses = await Promise.all([
+      requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`)),
+      requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}`)),
+      requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}/configuration`)),
+      requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agent-configurations`)),
+      requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}/config-revisions`)),
+      requestApp(app, (baseUrl) => request(baseUrl).get(`/api/agents/${agentId}/config-revisions/revision-1`)),
+    ]);
+
+    for (const res of responses) {
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const body = JSON.stringify(res.body);
+      expect(body).toContain("gpt-5.4");
+      expect(body).toContain("gpt-5.4-mini");
+      expect(body).not.toContain("promptTemplate");
+      expect(body).not.toContain("bootstrapPromptTemplate");
+      expect(body).not.toContain("instructionsText");
+      expect(body).not.toContain("instructionsRootPath");
+      expect(body).not.toContain("instructionsEntryFile");
+      expect(body).not.toContain("instructionsFilePath");
+      expect(body).not.toContain("env");
+      expect(body).not.toContain("PAPERCLIP_API_KEY");
+      expect(body).not.toContain("GH_TOKEN");
+      expect(body).not.toContain("CLAUDE_API_KEY");
+      expect(body).not.toContain("instruction-path");
+      expect(body).not.toContain("system prompt");
+      expect(body).not.toContain("/private/agent/instructions");
+    }
+  });
+
+  it("blocks instructions bundle metadata reads for read-only config access", async () => {
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
+      if (input.action === "agent_config:read") {
+        return {
+          allowed: true,
+          reason: "allow_explicit_grant",
+          explanation: "Allowed by read-only config grant",
+        };
+      }
+      if (input.action === "agents:create") {
+        return {
+          allowed: false,
+          reason: "deny_missing_grant",
+          explanation: "Missing permission: agents:create.",
+        };
+      }
+      return {
+        allowed: true,
+        reason: "allow_explicit_grant",
+        explanation: "Allowed by test grant",
+      };
+    });
+
+    const app = await createApp({
+      type: "board",
+      userId: "member-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get(`/api/agents/${agentId}/instructions-bundle`));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.error).toContain("agents:create");
+    expect(mockAgentInstructionsService.getBundle).not.toHaveBeenCalled();
+  });
+
+  it("blocks instructions bundle file reads for read-only config access", async () => {
+    mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
+      if (input.action === "agent_config:read") {
+        return {
+          allowed: true,
+          reason: "allow_explicit_grant",
+          explanation: "Allowed by read-only config grant",
+        };
+      }
+      if (input.action === "agents:create") {
+        return {
+          allowed: false,
+          reason: "deny_missing_grant",
+          explanation: "Missing permission: agents:create.",
+        };
+      }
+      return {
+        allowed: true,
+        reason: "allow_explicit_grant",
+        explanation: "Allowed by test grant",
+      };
+    });
+
+    const app = await createApp({
+      type: "board",
+      userId: "member-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get(`/api/agents/${agentId}/instructions-bundle/file`)
+      .query({ path: "AGENTS.md" }));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.error).toContain("agents:create");
+    expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
   });
 
   it("normalizes direct agent creation to disable timer heartbeats by default", async () => {

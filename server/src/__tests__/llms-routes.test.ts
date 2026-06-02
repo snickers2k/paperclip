@@ -2,14 +2,14 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mockAgentService = vi.hoisted(() => ({
-  getById: vi.fn(),
+const mockAccessService = vi.hoisted(() => ({
+  decide: vi.fn(),
 }));
 
 const mockListServerAdapters = vi.hoisted(() => vi.fn());
 
-vi.mock("../services/agents.js", () => ({
-  agentService: () => mockAgentService,
+vi.mock("../services/access.js", () => ({
+  accessService: () => mockAccessService,
 }));
 
 vi.mock("../adapters/index.js", () => ({
@@ -17,8 +17,8 @@ vi.mock("../adapters/index.js", () => ({
 }));
 
 function registerModuleMocks() {
-  vi.doMock("../services/agents.js", () => ({
-    agentService: () => mockAgentService,
+  vi.doMock("../services/access.js", () => ({
+    accessService: () => mockAccessService,
   }));
 
   vi.doMock("../adapters/index.js", () => ({
@@ -49,6 +49,11 @@ describe("llm routes", () => {
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
     vi.clearAllMocks();
+    mockAccessService.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_explicit_grant",
+      explanation: "Allowed by test grant",
+    });
     mockListServerAdapters.mockReturnValue([
       { type: "codex_local", agentConfigurationDoc: "# codex_local agent configuration" },
     ]);
@@ -71,5 +76,28 @@ describe("llm routes", () => {
     expect(res.text).toContain("sourceIssueId/sourceIssueIds");
     expect(res.text).toContain("Timer heartbeats are opt-in for new hires.");
     expect(res.text).toContain("Leave runtimeConfig.heartbeat.enabled false");
+  });
+
+  it("allows agents with read-only config access to read adapter reflection", async () => {
+    const app = await createApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      source: "agent_key",
+    });
+
+    const res = await request(app).get("/api/llms/agent-configuration/codex_local.txt");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("# codex_local agent configuration");
+    expect(mockAccessService.decide).toHaveBeenCalledWith({
+      actor: expect.objectContaining({
+        type: "agent",
+        agentId: "agent-1",
+        companyId: "company-1",
+      }),
+      action: "agent_config:read",
+      resource: { type: "company", companyId: "company-1" },
+    });
   });
 });

@@ -86,9 +86,15 @@ function companyIdForResource(resource: AuthorizationResource) {
 }
 
 function permissionForAction(action: AuthorizationAction): PermissionKey | null {
-  if (action === "agent_config:read" || action === "agent_config:update") return "agents:create";
+  if (action === "agent_config:read") return "agent_config:read";
+  if (action === "agent_config:update") return "agents:create";
   if (action === "issue:mutate") return null;
   return action;
+}
+
+function fallbackPermissionKeysForAction(action: AuthorizationAction): PermissionKey[] {
+  if (action === "agent_config:read") return ["agents:create"];
+  return [];
 }
 
 function canCreateAgentsLegacy(agent: { role: string; permissions: Record<string, unknown> | null | undefined }) {
@@ -560,6 +566,9 @@ export function authorizationService(db: Db) {
   }): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
+    const permissionKeysToTry = permissionKey
+      ? Array.from(new Set([permissionKey, ...fallbackPermissionKeysForAction(input.action)]))
+      : [];
 
     async function decideWithTaskAssignmentGrants(
       principalType: PrincipalType,
@@ -584,6 +593,31 @@ export function authorizationService(db: Db) {
       });
       if (scopedDecision.allowed || broadDecision.reason === "deny_missing_grant") return scopedDecision;
       return broadDecision;
+    }
+
+    async function decideWithPermissionGrants(
+      principalType: PrincipalType,
+      principalId: string,
+    ): Promise<AuthorizationDecision> {
+      let lastDecision: AuthorizationDecision | null = null;
+      for (const grantPermissionKey of permissionKeysToTry) {
+        const decision = await decidePrincipalGrant({
+          companyId,
+          principalType,
+          principalId,
+          action: input.action,
+          permissionKey: grantPermissionKey,
+          scope: input.scope,
+        });
+        if (decision.allowed) return decision;
+        if (decision.reason === "deny_missing_membership") return decision;
+        lastDecision = decision;
+      }
+      return lastDecision ?? deny({
+        action: input.action,
+        reason: "deny_unsupported_action",
+        explanation: `No permission mapping exists for ${input.action}.`,
+      });
     }
 
     async function denyForAssignmentPolicyIfNeeded(
@@ -674,14 +708,7 @@ export function authorizationService(db: Db) {
         if (policyEffect.kind === "restricted") return denyRestrictedAssignmentPolicy(policyEffect);
         return grantDecision;
       }
-      return decidePrincipalGrant({
-        companyId,
-        principalType: "user",
-        principalId: input.actor.userId,
-        action: input.action,
-        permissionKey,
-        scope: input.scope,
-      });
+      return decideWithPermissionGrants("user", input.actor.userId);
     }
 
     const actorAgentId = input.actor.agentId ?? null;
@@ -769,14 +796,7 @@ export function authorizationService(db: Db) {
     }
 
     if (permissionKey) {
-      const grantDecision = await decidePrincipalGrant({
-        companyId,
-        principalType: "agent",
-        principalId: actorAgentId,
-        action: input.action,
-        permissionKey,
-        scope: input.scope,
-      });
+      const grantDecision = await decideWithPermissionGrants("agent", actorAgentId);
       if (grantDecision.allowed) return grantDecision;
     }
 

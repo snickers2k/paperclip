@@ -1466,6 +1466,77 @@ function normalizeUsageTotals(usage: UsageSummary | null | undefined): UsageTota
   };
 }
 
+export function normalizeHeartbeatRunUsageJson(
+  usageJson: unknown,
+  defaults?: { costCents?: number | null },
+): Record<string, unknown> | null {
+  const parsed = parseObject(usageJson);
+  if (Object.keys(parsed).length === 0) return null;
+
+  const inputTokens = Math.max(
+    0,
+    Math.floor(asNumber(parsed.inputTokens, asNumber(parsed.input_tokens, 0))),
+  );
+  const cachedInputTokens = Math.max(
+    0,
+    Math.floor(
+      asNumber(
+        parsed.cachedInputTokens,
+        asNumber(parsed.cached_input_tokens, asNumber(parsed.cache_read_input_tokens, 0)),
+      ),
+    ),
+  );
+  const outputTokens = Math.max(
+    0,
+    Math.floor(asNumber(parsed.outputTokens, asNumber(parsed.output_tokens, 0))),
+  );
+  const totalTokens = Math.max(
+    0,
+    Math.floor(asNumber(parsed.totalTokens, asNumber(parsed.total_tokens, inputTokens + outputTokens))),
+  );
+  const costCents = Math.max(
+    0,
+    Math.floor(asNumber(parsed.costCents, asNumber(parsed.cost_cents, asNumber(defaults?.costCents, 0)))),
+  );
+
+  const hasRawTotals =
+    Object.prototype.hasOwnProperty.call(parsed, "rawInputTokens")
+    || Object.prototype.hasOwnProperty.call(parsed, "rawCachedInputTokens")
+    || Object.prototype.hasOwnProperty.call(parsed, "rawOutputTokens");
+  const rawInputTokens = Math.max(
+    0,
+    Math.floor(asNumber(parsed.rawInputTokens, inputTokens)),
+  );
+  const rawCachedInputTokens = Math.max(
+    0,
+    Math.floor(asNumber(parsed.rawCachedInputTokens, cachedInputTokens)),
+  );
+  const rawOutputTokens = Math.max(
+    0,
+    Math.floor(asNumber(parsed.rawOutputTokens, outputTokens)),
+  );
+  const rawTotalTokens = hasRawTotals
+    ? Math.max(0, Math.floor(asNumber(parsed.rawTotalTokens, rawInputTokens + rawOutputTokens)))
+    : undefined;
+
+  return {
+    ...parsed,
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    totalTokens,
+    costCents,
+    ...(hasRawTotals
+      ? {
+          rawInputTokens,
+          rawCachedInputTokens,
+          rawOutputTokens,
+          ...(rawTotalTokens !== undefined ? { rawTotalTokens } : {}),
+        }
+      : {}),
+  };
+}
+
 function readRawUsageTotals(usageJson: unknown): UsageTotals | null {
   const parsed = parseObject(usageJson);
   if (Object.keys(parsed).length === 0) return null;
@@ -2589,7 +2660,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
   async function getRun(runId: string, opts?: { unsafeFullResultJson?: boolean }) {
     const safeForLegacyEncoding = !opts?.unsafeFullResultJson && await hasUnsafeTextProjectionDatabase();
-    return db
+    const run = await db
       .select(
         opts?.unsafeFullResultJson
           ? getTableColumns(heartbeatRuns)
@@ -2600,6 +2671,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
+    if (!run) return null;
+    return {
+      ...run,
+      usageJson: normalizeHeartbeatRunUsageJson(run.usageJson),
+    };
   }
 
   async function getRunLogAccess(runId: string) {
@@ -6760,7 +6836,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       const shouldRetry = tracksLocalChild && (!!run.processPid || !!run.processGroupId) && (run.processLossRetryCount ?? 0) < 1;
       const baseMessage = buildProcessLossMessage(run, descendantOnlyCleanup ? { descendantOnly: true } : undefined);
 
-      let finalizedRun = await setRunStatus(run.id, "failed", {
+      let finalizedRun: Awaited<ReturnType<typeof getRun>> = await setRunStatus(run.id, "failed", {
         error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
         errorCode: "process_lost",
         finishedAt: now,
@@ -7030,51 +7106,51 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     activeRunExecutions.add(run.id);
 
     try {
-    const agent = await getAgent(run.agentId);
-    if (!agent) {
-      await setRunStatus(runId, "failed", {
-        error: "Agent not found",
-        errorCode: "agent_not_found",
-        finishedAt: new Date(),
-      });
-      await setWakeupStatus(run.wakeupRequestId, "failed", {
-        finishedAt: new Date(),
-        error: "Agent not found",
-      });
-      const failedRun = await getRun(runId);
-      if (failedRun) await releaseIssueExecutionAndPromote(failedRun);
-      return;
-    }
-
-    const runtime = await ensureRuntimeState(agent);
-    const context = parseObject(run.contextSnapshot);
-    const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
-    const sessionCodec = getAdapterSessionCodec(agent.adapterType);
-    const issueId = readNonEmptyString(context.issueId);
-    let issueContext = issueId ? await getIssueExecutionContext(agent.companyId, issueId) : null;
-    const issueDependencyReadiness = issueId
-      ? await issuesSvc.listDependencyReadiness(agent.companyId, [issueId]).then((rows) => rows.get(issueId) ?? null)
-      : null;
-    if (
-      issueId &&
-      issueContext &&
-      shouldAutoCheckoutIssueForWake({
-        contextSnapshot: context,
-        issueStatus: issueContext.status,
-        issueAssigneeAgentId: issueContext.assigneeAgentId,
-        isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
-        agentId: agent.id,
-      })
-    ) {
-      try {
-        await issuesSvc.checkout(issueId, agent.id, ["todo", "backlog", "blocked"], run.id);
-        context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
-      } catch (error) {
-        if (!isCheckoutConflictError(error)) throw error;
-        context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+      const agent = await getAgent(run.agentId);
+      if (!agent) {
+        await setRunStatus(runId, "failed", {
+          error: "Agent not found",
+          errorCode: "agent_not_found",
+          finishedAt: new Date(),
+        });
+        await setWakeupStatus(run.wakeupRequestId, "failed", {
+          finishedAt: new Date(),
+          error: "Agent not found",
+        });
+        const failedRun = await getRun(runId);
+        if (failedRun) await releaseIssueExecutionAndPromote(failedRun);
+        return;
       }
-      issueContext = await getIssueExecutionContext(agent.companyId, issueId);
-    }
+
+      const runtime = await ensureRuntimeState(agent);
+      const context = parseObject(run.contextSnapshot);
+      const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
+      const sessionCodec = getAdapterSessionCodec(agent.adapterType);
+      const issueId = readNonEmptyString(context.issueId);
+      let issueContext = issueId ? await getIssueExecutionContext(agent.companyId, issueId) : null;
+      const issueDependencyReadiness = issueId
+        ? await issuesSvc.listDependencyReadiness(agent.companyId, [issueId]).then((rows) => rows.get(issueId) ?? null)
+        : null;
+      if (
+        issueId &&
+        issueContext &&
+        shouldAutoCheckoutIssueForWake({
+          contextSnapshot: context,
+          issueStatus: issueContext.status,
+          issueAssigneeAgentId: issueContext.assigneeAgentId,
+          isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
+          agentId: agent.id,
+        })
+      ) {
+        try {
+          await issuesSvc.checkout(issueId, agent.id, ["todo", "backlog", "blocked"], run.id);
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+        } catch (error) {
+          if (!isCheckoutConflictError(error)) throw error;
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+        }
+        issueContext = await getIssueExecutionContext(agent.companyId, issueId);
+      }
     const wakeCommentId = deriveCommentId(context, null);
     const wakeCommentContext =
       issueContext && wakeCommentId
@@ -7808,7 +7884,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           lastOutputBytes: pendingOutputProgress.bytes,
           updatedAt: new Date(),
         })
-        .where(eq(heartbeatRuns.id, run.id));
+        .where(eq(heartbeatRuns.id, runId));
       lastOutputFlushAt = pendingOutputProgress.at;
       outputProgressState.pending = null;
     };
@@ -7822,11 +7898,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           contextSnapshot: context,
           updatedAt: new Date(),
         })
-        .where(eq(heartbeatRuns.id, run.id))
+        .where(eq(heartbeatRuns.id, runId))
         .returning()
         .then((rows) => rows[0] ?? null);
       if (runningWithSession) run = runningWithSession;
 
+      const currentRun = run;
       const runningAgent = await db
         .update(agents)
         .set({ status: "running", updatedAt: new Date() })
@@ -7846,7 +7923,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         });
       }
 
-      const currentRun = run;
       await appendRunEvent(currentRun, seq++, {
         eventType: "lifecycle",
         stream: "system",
@@ -7902,11 +7978,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             : sanitizedChunk;
 
         publishLiveEvent({
-          companyId: run.companyId,
+          companyId: currentRun.companyId,
           type: "heartbeat.run.log",
           payload: {
-            runId: run.id,
-            agentId: run.agentId,
+            runId: currentRun.id,
+            agentId: currentRun.agentId,
             ts,
             stream,
             chunk: payloadChunk,
@@ -8032,7 +8108,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       let adapterResult: Awaited<ReturnType<typeof adapter.execute>>;
       try {
         adapterResult = await adapter.execute({
-          runId: run.id,
+          runId,
           agent,
           runtime: runtimeForAdapter,
           config: runtimeConfig,
@@ -8045,7 +8121,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           onLog,
           onMeta: onAdapterMeta,
           onSpawn: async (meta) => {
-            await persistRunProcessMetadata(run.id, {
+            await persistRunProcessMetadata(runId, {
               pid: meta.pid,
               processGroupId:
                 "processGroupId" in meta && typeof meta.processGroupId === "number"
@@ -8195,7 +8271,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
       const usageJson =
         normalizedUsage || adapterResult.costUsd != null
-          ? ({
+          ? normalizeHeartbeatRunUsageJson({
               ...(normalizedUsage ?? {}),
               ...(rawUsage ? {
                 rawInputTokens: rawUsage.inputTokens,
@@ -8215,6 +8291,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               biller: resolveLedgerBiller(adapterResult),
               model: readNonEmptyString(adapterResult.model) ?? "unknown",
               ...(adapterResult.costUsd != null ? { costUsd: adapterResult.costUsd } : {}),
+              costCents: normalizeBilledCostCents(
+                adapterResult.costUsd,
+                normalizeLedgerBillingType(adapterResult.billingType),
+              ),
               billingType: normalizeLedgerBillingType(adapterResult.billingType),
             } as Record<string, unknown>)
           : null;
@@ -9983,6 +10063,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
         return {
           ...rest,
+          usageJson: normalizeHeartbeatRunUsageJson(rest.usageJson),
           contextSnapshot: summarizeHeartbeatRunContextSnapshot({
             issueId: contextIssueId,
             taskId: contextTaskId,

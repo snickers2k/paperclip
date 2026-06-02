@@ -3,24 +3,23 @@ import type { Db } from "@paperclipai/db";
 import { AGENT_ICON_NAMES } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { listServerAdapters } from "../adapters/index.js";
-import { agentService } from "../services/agents.js";
-
-function hasCreatePermission(agent: { role: string; permissions: Record<string, unknown> | null | undefined }) {
-  if (!agent.permissions || typeof agent.permissions !== "object") return false;
-  return Boolean((agent.permissions as Record<string, unknown>).canCreateAgents);
-}
+import { accessService } from "../services/access.js";
 
 export function llmRoutes(db: Db) {
   const router = Router();
-  const agentsSvc = agentService(db);
+  const access = accessService(db);
 
   async function assertCanRead(req: Request) {
     if (req.actor.type === "board") return;
-    if (req.actor.type !== "agent" || !req.actor.agentId) {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.companyId) {
       throw forbidden("Board or permitted agent authentication required");
     }
-    const actorAgent = await agentsSvc.getById(req.actor.agentId);
-    if (!actorAgent || !hasCreatePermission(actorAgent)) {
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "agent_config:read",
+      resource: { type: "company", companyId: req.actor.companyId },
+    });
+    if (!decision.allowed) {
       throw forbidden("Missing permission to read agent configuration reflection");
     }
   }

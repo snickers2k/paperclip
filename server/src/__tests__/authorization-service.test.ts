@@ -65,7 +65,7 @@ async function grantAgentPermission(
   db: ReturnType<typeof createDb>,
   companyId: string,
   agentId: string,
-  permissionKey: "tasks:assign" | "tasks:assign_scope",
+  permissionKey: "tasks:assign" | "tasks:assign_scope" | "agent_config:read" | "agents:create",
   scope: Record<string, unknown> | null = null,
 ) {
   await db.insert(companyMemberships).values({
@@ -149,20 +149,7 @@ describeEmbeddedPostgres("authorization service", () => {
     const company = await createCompany(db, "AgentGrant");
     const actorAgent = await createAgent(db, company.id);
     const targetAgent = await createAgent(db, company.id);
-    await db.insert(companyMemberships).values({
-      companyId: company.id,
-      principalType: "agent",
-      principalId: actorAgent.id,
-      status: "active",
-      membershipRole: "member",
-    });
-    await db.insert(principalPermissionGrants).values({
-      companyId: company.id,
-      principalType: "agent",
-      principalId: actorAgent.id,
-      permissionKey: "agents:create",
-      grantedByUserId: null,
-    });
+    await grantAgentPermission(db, company.id, actorAgent.id, "agents:create");
 
     const decision = await authorizationService(db).decide({
       actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_key" },
@@ -172,6 +159,22 @@ describeEmbeddedPostgres("authorization service", () => {
 
     expect(decision.allowed).toBe(true);
     expect(decision.grant?.permissionKey).toBe("agents:create");
+  });
+
+  it("allows explicit read-only config grants without create permission", async () => {
+    const company = await createCompany(db, "AgentConfigRead");
+    const actorAgent = await createAgent(db, company.id);
+    const targetAgent = await createAgent(db, company.id);
+    await grantAgentPermission(db, company.id, actorAgent.id, "agent_config:read");
+
+    const decision = await authorizationService(db).decide({
+      actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_key" },
+      action: "agent_config:read",
+      resource: { type: "agent", companyId: company.id, agentId: targetAgent.id },
+    });
+
+    expect(decision.allowed).toBe(true);
+    expect(decision.grant?.permissionKey).toBe("agent_config:read");
   });
 
   it("denies cross-company agent decisions before grant evaluation", async () => {

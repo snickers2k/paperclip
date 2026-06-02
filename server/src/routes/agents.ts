@@ -158,6 +158,23 @@ export function agentRoutes(
     "instructionsFilePath",
     "agentsMdPath",
   ] as const;
+  const READ_ONLY_CONFIGURATION_OMIT_KEYS = new Set([
+    ...KNOWN_INSTRUCTIONS_BUNDLE_KEYS,
+    "instructions",
+    "instructionsText",
+    "instruction-path",
+    "instructionPath",
+    "env",
+    "promptTemplate",
+    "bootstrapPromptTemplate",
+    "PAPERCLIP_API_KEY",
+    "GH_TOKEN",
+    "CLAUDE_API_KEY",
+  ]);
+
+  function shouldOmitReadOnlyConfigurationValue(value: unknown) {
+    return typeof value === "string" && READ_ONLY_CONFIGURATION_OMIT_KEYS.has(value);
+  }
 
   const router = Router();
   const svc = agentService(db);
@@ -580,8 +597,36 @@ export function agentRoutes(
     throw forbidden(decision.explanation);
   }
 
-  async function assertCanReadConfigurations(req: Request, companyId: string) {
+  type AgentConfigurationAccessLevel = "none" | "read_only" | "full";
+
+  async function getAgentConfigurationAccessLevel(
+    req: Request,
+    companyId: string,
+  ): Promise<AgentConfigurationAccessLevel> {
+    assertCompanyAccess(req, companyId);
+    const readDecision = await access.decide({
+      actor: req.actor,
+      action: "agent_config:read",
+      resource: { type: "company", companyId },
+    });
+    if (!readDecision.allowed) return "none";
+
+    const fullDecision = await access.decide({
+      actor: req.actor,
+      action: "agents:create",
+      resource: { type: "company", companyId },
+    });
+    return fullDecision.allowed ? "full" : "read_only";
+  }
+
+  async function assertCanManageConfigurations(req: Request, companyId: string) {
     return assertCanCreateAgentsForCompany(req, companyId);
+  }
+
+  async function assertCanReadConfigurations(req: Request, companyId: string) {
+    const accessLevel = await getAgentConfigurationAccessLevel(req, companyId);
+    if (accessLevel !== "none") return accessLevel;
+    throw forbidden("Missing permission to read agent configurations");
   }
 
   async function getAccessibleAgent(req: Request, res: Response, id: string) {
@@ -595,16 +640,6 @@ export function agentRoutes(
       await assertBoardCanManageAgentsForCompany(req, agent.companyId);
     }
     return agent;
-  }
-
-  async function actorCanReadConfigurationsForCompany(req: Request, companyId: string) {
-    assertCompanyAccess(req, companyId);
-    const decision = await access.decide({
-      actor: req.actor,
-      action: "agent_config:read",
-      resource: { type: "company", companyId },
-    });
-    return decision.allowed;
   }
 
   async function buildSkippedWakeupResponse(
@@ -683,20 +718,6 @@ export function agentRoutes(
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation);
-  }
-
-  async function assertCanReadAgent(req: Request, targetAgent: { companyId: string }) {
-    assertCompanyAccess(req, targetAgent.companyId);
-    if (req.actor.type === "board") {
-      await assertCanReadConfigurations(req, targetAgent.companyId);
-      return;
-    }
-    if (!req.actor.agentId) throw forbidden("Agent authentication required");
-
-    const actorAgent = await svc.getById(req.actor.agentId);
-    if (!actorAgent || actorAgent.companyId !== targetAgent.companyId) {
-      throw forbidden("Agent key cannot access another company");
-    }
   }
 
   function assertKnownAdapterType(type: string | null | undefined): string {
@@ -1134,6 +1155,16 @@ export function agentRoutes(
     await assertBoardCanManageAgentsForCompany(req, targetAgent.companyId);
   }
 
+  async function assertCanReadInstructionsBundle(req: Request, targetAgent: { companyId: string }) {
+    assertCompanyAccess(req, targetAgent.companyId);
+    if (req.actor.type !== "board") {
+      throw forbidden(
+        "Only board-authenticated callers can read instructions bundle metadata or file contents",
+      );
+    }
+    await assertBoardCanManageAgentsForCompany(req, targetAgent.companyId);
+  }
+
   function assertNoAgentInstructionsConfigMutation(
     req: Request,
     adapterConfig: Record<string, unknown> | null | undefined,
@@ -1273,6 +1304,34 @@ export function agentRoutes(
     };
   }
 
+  function redactForConfigurationReaderView(agent: Awaited<ReturnType<typeof svc.getById>>) {
+    if (!agent) return null;
+    return {
+      ...agent,
+      adapterConfig: redactReadOnlyConfiguration(agent.adapterConfig) ?? {},
+      runtimeConfig: redactReadOnlyConfiguration(agent.runtimeConfig) ?? {},
+    };
+  }
+
+  function redactReadOnlyConfiguration(value: unknown): Record<string, unknown> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const redacted = redactEventPayload(value as Record<string, unknown>) ?? {};
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(redacted)) {
+      if (READ_ONLY_CONFIGURATION_OMIT_KEYS.has(key)) continue;
+      if (Array.isArray(entry)) {
+        result[key] = entry
+          .filter((item) => !shouldOmitReadOnlyConfigurationValue(item))
+          .map((item) => (item && typeof item === "object" ? redactReadOnlyConfiguration(item) : item));
+      } else if (entry && typeof entry === "object") {
+        result[key] = redactReadOnlyConfiguration(entry);
+      } else {
+        result[key] = entry;
+      }
+    }
+    return result;
+  }
+
   function redactAgentConfiguration(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
     return {
@@ -1284,8 +1343,8 @@ export function agentRoutes(
       status: agent.status,
       reportsTo: agent.reportsTo,
       adapterType: agent.adapterType,
-      adapterConfig: redactEventPayload(agent.adapterConfig),
-      runtimeConfig: redactEventPayload(agent.runtimeConfig),
+      adapterConfig: redactReadOnlyConfiguration(agent.adapterConfig),
+      runtimeConfig: redactReadOnlyConfiguration(agent.runtimeConfig),
       permissions: agent.permissions,
       updatedAt: agent.updatedAt,
     };
@@ -1296,12 +1355,12 @@ export function agentRoutes(
     const record = snapshot as Record<string, unknown>;
     return {
       ...record,
-      adapterConfig: redactEventPayload(
+      adapterConfig: redactReadOnlyConfiguration(
         typeof record.adapterConfig === "object" && record.adapterConfig !== null
           ? (record.adapterConfig as Record<string, unknown>)
           : {},
       ),
-      runtimeConfig: redactEventPayload(
+      runtimeConfig: redactReadOnlyConfiguration(
         typeof record.runtimeConfig === "object" && record.runtimeConfig !== null
           ? (record.runtimeConfig as Record<string, unknown>)
           : {},
@@ -1392,7 +1451,7 @@ export function agentRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       const type = assertKnownAdapterType(req.params.type as string);
-      await assertCanReadConfigurations(req, companyId);
+      await assertCanManageConfigurations(req, companyId);
 
       const adapter = requireServerAdapter(type);
 
@@ -1467,7 +1526,7 @@ export function agentRoutes(
       res.status(404).json({ error: "Agent not found" });
       return;
     }
-    await assertCanReadConfigurations(req, agent.companyId);
+    await assertCanManageConfigurations(req, agent.companyId);
 
     const adapter = findActiveServerAdapter(agent.adapterType);
     if (!adapter?.listSkills) {
@@ -1607,9 +1666,13 @@ export function agentRoutes(
       return;
     }
     const result = await svc.list(companyId);
-    const canReadConfigs = await actorCanReadConfigurationsForCompany(req, companyId);
-    if (canReadConfigs) {
+    const accessLevel = await getAgentConfigurationAccessLevel(req, companyId);
+    if (accessLevel === "full") {
       res.json(result);
+      return;
+    }
+    if (accessLevel === "read_only") {
+      res.json(result.map((agent) => redactForConfigurationReaderView(agent)));
       return;
     }
     res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
@@ -1797,11 +1860,15 @@ export function agentRoutes(
     }
     assertCompanyAccess(req, agent.companyId);
     const isSelf = req.actor.type === "agent" && req.actor.agentId === id;
-    const canReadSensitiveDetail = isSelf
-      ? true
-      : await actorCanReadConfigurationsForCompany(req, agent.companyId);
-    if (!canReadSensitiveDetail) {
+    const accessLevel = isSelf
+      ? "full" as const
+      : await getAgentConfigurationAccessLevel(req, agent.companyId);
+    if (accessLevel === "none") {
       res.json(await buildAgentDetail(agent, { restricted: true }));
+      return;
+    }
+    if (accessLevel === "read_only") {
+      res.json(await buildAgentDetail(redactForConfigurationReaderView(agent)!));
       return;
     }
     res.json(await buildAgentDetail(agent));
@@ -2389,7 +2456,7 @@ export function agentRoutes(
       res.status(404).json({ error: "Agent not found" });
       return;
     }
-    await assertCanReadAgent(req, existing);
+    await assertCanReadInstructionsBundle(req, existing);
     res.json(await instructions.getBundle(existing));
   });
 
@@ -2448,7 +2515,7 @@ export function agentRoutes(
       res.status(404).json({ error: "Agent not found" });
       return;
     }
-    await assertCanReadAgent(req, existing);
+    await assertCanReadInstructionsBundle(req, existing);
 
     const relativePath = typeof req.query.path === "string" ? req.query.path : "";
     if (!relativePath.trim()) {
